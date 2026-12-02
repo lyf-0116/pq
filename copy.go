@@ -20,14 +20,19 @@ var (
 )
 
 type copyin struct {
-	cn      *conn
-	buffer  []byte
+	cn     *conn
+	buffer []byte
+	// rowBuf is a scratch buffer used to encode a whole row before it is
+	// appended to buffer, so a failed encoding cannot leave a partial row
+	// or wipe the accumulated CopyData.
+	rowBuf  []byte
 	rowData chan []byte
 	done    chan bool
 	closed  bool
 	mu      struct {
 		sync.Mutex
-		err error
+		err       error
+		poisonErr error
 		driver.Result
 	}
 }
@@ -193,6 +198,25 @@ func (ci *copyin) setError(err error) {
 	ci.mu.Unlock()
 }
 
+// setPoisonError marks the COPY stream as unusable after a client-side
+// failure (for example a value that cannot be encoded). The server is still
+// in CopyIn mode, so Close aborts the copy with CopyFail instead of sending
+// CopyDone and letting the already streamed rows commit.
+func (ci *copyin) setPoisonError(err error) {
+	ci.mu.Lock()
+	if ci.mu.poisonErr == nil {
+		ci.mu.poisonErr = err
+	}
+	ci.mu.Unlock()
+}
+
+func (ci *copyin) poisonError() error {
+	ci.mu.Lock()
+	err := ci.mu.poisonErr
+	ci.mu.Unlock()
+	return err
+}
+
 func (ci *copyin) setResult(result driver.Result) {
 	ci.mu.Lock()
 	ci.mu.Result = result
@@ -242,21 +266,33 @@ func (ci *copyin) Exec(v []driver.Value) (driver.Result, error) {
 		return ci.getResult(), nil
 	}
 
+	if err := ci.poisonError(); err != nil {
+		return nil, err
+	}
+
 	var (
 		numValues = len(v)
 		err       error
 	)
+	// Encode the entire row into rowBuf first and only append it to
+	// ci.buffer once every value (and the column separators and newline)
+	// has been encoded successfully. appendEncodedText returns nil when it
+	// cannot encode a value; assigning that directly to ci.buffer would
+	// discard the message header and every row accumulated so far.
+	row := ci.rowBuf[:0]
 	for i, value := range v {
-		ci.buffer, err = appendEncodedText(ci.buffer, value)
+		row, err = appendEncodedText(row, value)
 		if err != nil {
-			return nil, ci.cn.handleError(err)
+			ci.setPoisonError(err)
+			return nil, err
 		}
 		if i < numValues-1 {
-			ci.buffer = append(ci.buffer, '\t')
+			row = append(row, '\t')
 		}
 	}
-
-	ci.buffer = append(ci.buffer, '\n')
+	row = append(row, '\n')
+	ci.rowBuf = row
+	ci.buffer = append(ci.buffer, row...)
 
 	if len(ci.buffer) > ciBufferFlushSize {
 		err := ci.flush(ci.buffer)
@@ -288,6 +324,9 @@ func (ci *copyin) CopyData(ctx context.Context, line string) (driver.Result, err
 	if err := ci.err(); err != nil {
 		return nil, err
 	}
+	if err := ci.poisonError(); err != nil {
+		return nil, err
+	}
 
 	ci.buffer = append(ci.buffer, []byte(line)...)
 	ci.buffer = append(ci.buffer, '\n')
@@ -315,6 +354,10 @@ func (ci *copyin) Close() error {
 		return err
 	}
 
+	if poisonErr := ci.poisonError(); poisonErr != nil {
+		return ci.closePoisoned(poisonErr)
+	}
+
 	if len(ci.buffer) > 0 {
 		err := ci.flush(ci.buffer)
 		if err != nil {
@@ -333,4 +376,35 @@ func (ci *copyin) Close() error {
 		return err
 	}
 	return nil
+}
+
+// closePoisoned aborts a COPY that failed on the client side before the bad
+// row was ever sent. The server is still in CopyIn mode and is waiting for
+// CopyData/CopyDone/CopyFail, so send CopyFail with the original error and
+// let resploop drain the ErrorResponse and ReadyForQuery. This keeps the
+// connection synchronized and leaves the server transaction in the failed
+// state, instead of sending CopyDone and committing the rows already
+// streamed. The client-side cause is returned so the real error is not
+// replaced by driver.ErrBadConn.
+func (ci *copyin) closePoisoned(poisonErr error) error {
+	msg := make([]byte, 5, 5+len(poisonErr.Error())+1)
+	msg[0] = byte(proto.CopyFail)
+	msg = append(msg, poisonErr.Error()...)
+	msg = append(msg, 0)
+	if err := ci.flush(msg); err != nil {
+		return ci.cn.handleError(err)
+	}
+
+	<-ci.done
+
+	// A transport or protocol failure while draining marks the connection
+	// bad; return the concrete error recorded by resploop rather than the
+	// generic driver.ErrBadConn.
+	if err := ci.getBad(); err != nil {
+		if cause := ci.err(); cause != nil {
+			return cause
+		}
+		return err
+	}
+	return poisonErr
 }

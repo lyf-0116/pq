@@ -17,6 +17,15 @@ unreleased
 
 ### Fixes
 
+- `COPY FROM STDIN` could corrupt the stream when a row contained a value
+  that could not be encoded: the row is now encoded into a temporary buffer
+  and appended to the COPY buffer only after the whole row succeeds. A failed
+  COPY is marked poisoned; `Close` aborts it with `CopyFail` and waits for
+  `ReadyForQuery` instead of sending `CopyDone` and committing the rows
+  already streamed. The client-side encoding error is returned as-is and is
+  no longer classified as `driver.ErrBadConn`, so the connection stays
+  synchronized and the real error is not masked.
+
 - `sslnegotiation=direct` didn't work due to missing ALPN protocol [[#1332]).
 
 - Revert "clearer error when starting a new query while pq is still processing
