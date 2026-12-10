@@ -15,6 +15,10 @@ var typeByteSlice = reflect.TypeFor[[]byte]()
 var typeDriverValuer = reflect.TypeFor[driver.Valuer]()
 var typeSQLScanner = reflect.TypeFor[sql.Scanner]()
 
+func isByteSliceType(t reflect.Type) bool {
+	return t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8
+}
+
 // Array returns the optimal driver.Valuer and sql.Scanner for an array or
 // slice of any dimension.
 //
@@ -269,10 +273,10 @@ func (a Float64Array) Value() (driver.Value, error) {
 		b := make([]byte, 1, 1+2*n)
 		b[0] = '{'
 
-		b = strconv.AppendFloat(b, a[0], 'f', -1, 64)
+		b = appendPostgresFloat(b, float64(a[0]), 64)
 		for i := 1; i < n; i++ {
 			b = append(b, ',')
-			b = strconv.AppendFloat(b, a[i], 'f', -1, 64)
+			b = appendPostgresFloat(b, float64(a[i]), 64)
 		}
 
 		return string(append(b, '}')), nil
@@ -333,10 +337,10 @@ func (a Float32Array) Value() (driver.Value, error) {
 		b := make([]byte, 1, 1+2*n)
 		b[0] = '{'
 
-		b = strconv.AppendFloat(b, float64(a[0]), 'f', -1, 32)
+		b = appendPostgresFloat(b, float64(a[0]), 32)
 		for i := 1; i < n; i++ {
 			b = append(b, ',')
-			b = strconv.AppendFloat(b, float64(a[i]), 'f', -1, 32)
+			b = appendPostgresFloat(b, float64(a[i]), 32)
 		}
 
 		return string(append(b, '}')), nil
@@ -366,6 +370,18 @@ func (GenericArray) evaluateDestination(rt reflect.Type) (reflect.Type, func([]b
 					err = ss.Scan(src)
 				}
 				return
+			}
+			goto FoundType
+		}
+
+		if isByteSliceType(rt) {
+			assign = func(src []byte, dest reflect.Value) error {
+				b, err := parseBytea(src)
+				if err != nil {
+					return err
+				}
+				dest.Set(reflect.ValueOf(b).Convert(rt))
+				return nil
 			}
 			goto FoundType
 		}
@@ -698,13 +714,13 @@ func appendArray(b []byte, rv reflect.Value, n int) ([]byte, string, error) {
 	b = append(b, '{')
 
 	if b, del, err = appendArrayElement(b, rv.Index(0)); err != nil {
-		return b, del, err
+		return b, del, fmt.Errorf("pq: array element index %d: %w", 0, err)
 	}
 
 	for i := 1; i < n; i++ {
 		b = append(b, del...)
 		if b, del, err = appendArrayElement(b, rv.Index(i)); err != nil {
-			return b, del, err
+			return b, del, fmt.Errorf("pq: array element index %d: %w", i, err)
 		}
 	}
 
@@ -720,13 +736,22 @@ func appendArray(b []byte, rv reflect.Value, n int) ([]byte, string, error) {
 //
 // See http://www.postgresql.org/docs/current/static/arrays.html#ARRAYS-IO
 func appendArrayElement(b []byte, rv reflect.Value) ([]byte, string, error) {
+	var namedByteSlice bool
 	if k := rv.Kind(); k == reflect.Array || k == reflect.Slice {
-		if t := rv.Type(); t != typeByteSlice && !t.Implements(typeDriverValuer) {
+		t := rv.Type()
+		namedByteSlice = k == reflect.Slice &&
+			isByteSliceType(t) && t != typeByteSlice && !t.Implements(typeDriverValuer)
+
+		if !t.Implements(typeDriverValuer) && !(k == reflect.Slice && isByteSliceType(t)) {
 			if n := rv.Len(); n > 0 {
 				return appendArray(b, rv, n)
 			}
 
-			return b, "", nil
+			del := ","
+			if ad, ok := rv.Interface().(ArrayDelimiter); ok {
+				del = ad.ArrayDelimiter()
+			}
+			return append(b, '{', '}'), del, nil
 		}
 	}
 
@@ -746,6 +771,9 @@ func appendArrayElement(b []byte, rv reflect.Value) ([]byte, string, error) {
 	case nil:
 		return append(b, "NULL"...), del, nil
 	case []byte:
+		if namedByteSlice {
+			return appendArrayByteaElement(b, v), del, nil
+		}
 		return appendArrayQuotedBytes(b, v), del, nil
 	case string:
 		return appendArrayQuotedBytes(b, []byte(v)), del, nil
@@ -753,6 +781,16 @@ func appendArrayElement(b []byte, rv reflect.Value) ([]byte, string, error) {
 
 	b, err = appendValue(b, iv)
 	return b, del, err
+}
+
+// appendArrayByteaElement appends one bytea value as a quoted array element.
+// The bytea hex prefix contains a backslash; array quoting escapes it again,
+// matching ByteaArray.Value.
+func appendArrayByteaElement(b, v []byte) []byte {
+	b = append(b, '"')
+	b = append(b, '\\', '\\', 'x')
+	b = hex.AppendEncode(b, v)
+	return append(b, '"')
 }
 
 func appendArrayQuotedBytes(b, v []byte) []byte {

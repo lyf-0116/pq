@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -23,12 +24,30 @@ func binaryEncode(x any) ([]byte, error) {
 	}
 }
 
+// appendPostgresFloat appends a float using the text representation accepted
+// by PostgreSQL. strconv's 'f' format renders non-finite values as "+Inf",
+// while PostgreSQL array and scalar text input uses "Infinity".
+func appendPostgresFloat(b []byte, v float64, bitSize int) []byte {
+	switch {
+	case math.IsNaN(v):
+		return append(b, "NaN"...)
+	case math.IsInf(v, 1):
+		return append(b, "Infinity"...)
+	case math.IsInf(v, -1):
+		return append(b, "-Infinity"...)
+	default:
+		return strconv.AppendFloat(b, v, 'f', -1, bitSize)
+	}
+}
+
 func encode(x any, pgtypOid oid.Oid) ([]byte, error) {
 	switch v := x.(type) {
 	case int64:
 		return strconv.AppendInt(nil, v, 10), nil
+	case float32:
+		return appendPostgresFloat(nil, float64(v), 32), nil
 	case float64:
-		return strconv.AppendFloat(nil, v, 'f', -1, 64), nil
+		return appendPostgresFloat(nil, v, 64), nil
 	case []byte:
 		if v == nil {
 			return nil, nil
@@ -141,8 +160,10 @@ func appendEncodedText(buf []byte, x any) ([]byte, error) {
 	switch v := x.(type) {
 	case int64:
 		return strconv.AppendInt(buf, v, 10), nil
+	case float32:
+		return appendPostgresFloat(buf, float64(v), 32), nil
 	case float64:
-		return strconv.AppendFloat(buf, v, 'f', -1, 64), nil
+		return appendPostgresFloat(buf, v, 64), nil
 	case []byte:
 		encodedBytea := encodeBytea(v)
 		return appendEscapedText(buf, string(encodedBytea)), nil
